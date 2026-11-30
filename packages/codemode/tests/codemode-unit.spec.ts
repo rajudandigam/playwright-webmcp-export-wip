@@ -365,3 +365,38 @@ test("CodeMode runs on any ToolSource, not only CDP", async () => {
   expect(r.result).toEqual({ n: 42, url: "https://app.example/next" });
   expect(cm.declarations()).toContain("double(args?: {");
 });
+
+test("an executor with run() keeps error names and log levels", async () => {
+  const { s, cm } = await setup({
+    executor: {
+      execute: async () => ({ result: undefined, error: "unused" }),
+      run: async (_code: string, providers: Array<{ name: string; fns: Record<string, (...args: unknown[]) => Promise<unknown>> }>) => {
+        const tools = providers.find((p) => p.name === "tools")!;
+        try {
+          await tools.fns.missing({});
+          return { ok: true, value: null, logs: [] };
+        } catch (err) {
+          return { ok: false, error: { name: (err as Error).name, message: (err as Error).message }, logs: [{ level: "warn", text: "looked" }] };
+        }
+      },
+    } as any,
+  });
+  s.addTools({ name: "present" });
+  const r = await cm.execute("ignored");
+  expect(r.error).toMatchObject({ name: "ToolUnavailableError" });
+  expect(r.logs).toEqual([{ level: "warn", text: "looked" }]);
+});
+
+test("an executor whose run() rejects yields a failed result instead of a throw", async () => {
+  const { cm } = await setup({
+    executor: {
+      execute: async () => ({ result: undefined }),
+      run: async () => {
+        throw Object.assign(new Error("The sandbox page did not answer within 300 ms"), { name: "SandboxUnavailableError" });
+      },
+    } as any,
+  });
+  const r = await cm.execute("return 1");
+  expect(r.ok).toBe(false);
+  expect(r.error).toEqual({ name: "SandboxUnavailableError", message: "The sandbox page did not answer within 300 ms" });
+});
