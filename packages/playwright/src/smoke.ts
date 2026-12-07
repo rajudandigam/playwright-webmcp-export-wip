@@ -147,7 +147,7 @@ export async function runSmoke(
   call: ToolCaller,
   options: SmokeOptions = {},
   watch: SmokeWatch | (() => string) = {},
-): Promise<SmokeReport & { skipped: string[] }> {
+): Promise<SmokeReport & { skipped: string[]; noInputs?: string[] }> {
   const { url: currentUrl, requests } = typeof watch === "function" ? { url: watch, requests: undefined } : watch;
   const ignored = requestFilter(options.ignoreRequests);
   const firstParty = new Set(
@@ -158,12 +158,16 @@ export async function runSmoke(
     }),
   );
   const { selected, skipped } = selectSmokeTools(tools, options);
+  const skippedNames = skipped.map((t) => t.name);
+  const noInputNames: string[] = [];
   const kinds = new Set(options.kinds ?? ["valid-minimal", "valid-full", "boundary", "invalid"]);
   const runs: SmokeRun[] = [];
   for (const tool of selected) {
     const watchRequests = isReadOnlyTool(tool) ? requests : undefined;
+    let ranForTool = 0;
     for (const generated of generateArguments(tool.inputSchema, options)) {
       if (!kinds.has(generated.kind)) continue;
+      ranForTool++;
       const startedAt = Date.now();
       const before = currentUrl?.();
       const stopRequests = watchRequests?.();
@@ -208,6 +212,10 @@ export async function runSmoke(
         ...extra,
       });
     }
+    if (ranForTool === 0) {
+      skippedNames.push(tool.name);
+      noInputNames.push(tool.name);
+    }
   }
-  return { ...judgeRuns(runs, options), skipped: skipped.map((t) => t.name) };
+  return { ...judgeRuns(runs, options), skipped: skippedNames, ...(noInputNames.length ? { noInputs: noInputNames } : {}) };
 }

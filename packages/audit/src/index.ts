@@ -59,7 +59,7 @@ export interface PageAudit {
   snapshot?: PageSnapshot;
   contract?: ToolContract;
   lint?: LintResult;
-  smoke?: SmokeReport & { skipped: string[] };
+  smoke?: SmokeReport & { skipped: string[]; noInputs?: string[] };
   api?: "native" | "none";
   cdp?: boolean;
 }
@@ -217,8 +217,12 @@ export function mergeChromiumArgs(extra: string[] = []): string[] {
     let list: string | undefined;
     if (arg.startsWith("--enable-features=")) {
       list = arg.slice("--enable-features=".length);
-    } else if (arg === "--enable-features" && i + 1 < extra.length) {
-      list = extra[++i];
+    } else if (arg === "--enable-features") {
+      if (i + 1 < extra.length && !extra[i + 1].startsWith("-")) {
+        list = extra[++i];
+      } else {
+        continue;
+      }
     }
     if (list !== undefined) {
       for (const f of list.split(",")) {
@@ -275,7 +279,10 @@ async function sendHeadersToOrigin(context: BrowserContext, origin: string, head
             delete redirectHeaders["content-length"];
             delete redirectHeaders["content-encoding"];
             delete redirectHeaders["transfer-encoding"];
-            await route.fulfill({ status: response.status(), headers: redirectHeaders });
+            // If an earlier hop converted POST to GET, force 303 on handoff so Chromium follows
+            // with a bodyless GET instead of re-uploading the original body on 307/308.
+            const handoffStatus = clearedBody && (response.status() === 307 || response.status() === 308) ? 303 : response.status();
+            await route.fulfill({ status: handoffStatus, headers: redirectHeaders });
             return;
           }
           const status = response.status();
@@ -321,6 +328,10 @@ export async function audit(options: AuditOptions): Promise<AuditReport> {
   const browser = options.browser ?? (await chromium.launch({ executablePath: options.executablePath, args: mergeChromiumArgs(options.args) }));
   const pages: PageAudit[] = [];
   let context: BrowserContext | undefined;
+  let auditError: unknown;
+  let hasAuditError = false;
+  let contextCloseError: unknown;
+  let hasContextCloseError = false;
   try {
     context = await browser.newContext();
     if (options.headers && Object.keys(options.headers).length) await sendHeadersToOrigin(context, startOrigin, options.headers);
@@ -345,15 +356,21 @@ export async function audit(options: AuditOptions): Promise<AuditReport> {
       pages.push(result);
       options.onPage?.(result);
     }
+  } catch (err) {
+    auditError = err;
+    hasAuditError = true;
   } finally {
     try {
       await context?.close();
-    } catch {
-      // Do not skip closing our own browser or mask an error from the audit loop.
+    } catch (err) {
+      contextCloseError = err;
+      hasContextCloseError = true;
     } finally {
       if (ownBrowser) await browser.close().catch(() => {});
     }
   }
+  if (hasAuditError) throw auditError;
+  if (!ownBrowser && hasContextCloseError) throw contextCloseError;
   const drift = detectDrift(pages);
   const tools = [...new Set(pages.flatMap((p) => p.contract?.tools.map((t) => t.name) ?? []))].sort();
   const baseline = options.baseline ? compareWithBaseline(pages, options.baseline) : undefined;
@@ -414,11 +431,23 @@ export function renderMarkdown(report: AuditReport): string {
         `Smoke: ${p.smoke.runs.length} generated input(s) against ${exercised} tool(s), ${p.smoke.findings.length} finding(s)${p.smoke.skipped.length ? `; not called: ${p.smoke.skipped.map((t) => `\`${t}\``).join(", ")}` : ""}.`,
         "",
       );
-      if (!p.smoke.runs.length && p.smoke.skipped.length)
-        lines.push(
-          "No tool on this page is annotated read-only (`readOnlyHint`), so none was called. Annotate the tools that are safe to call, or pass `--all-tools` (`smokeOptions: { all: true }`) to call every tool.",
-          "",
-        );
+      if (!p.smoke.runs.length && p.smoke.skipped.length) {
+        const noInputs = new Set(p.smoke.noInputs ?? []);
+        const hasSelectionSkipped = p.smoke.skipped.some((name) => !noInputs.has(name));
+        if (noInputs.size && !hasSelectionSkipped) {
+          lines.push("No generated inputs matched the selected smoke kinds for the selected tool(s) on this page.", "");
+        } else if (!noInputs.size) {
+          lines.push(
+            "No tool on this page is annotated read-only (`readOnlyHint`), so none was called. Annotate the tools that are safe to call, or pass `--all-tools` (`smokeOptions: { all: true }`) to call every tool.",
+            "",
+          );
+        } else {
+          lines.push(
+            `No generated inputs matched the selected smoke kinds for ${[...noInputs].map((t) => `\`${t}\``).join(", ")}. Other tool(s) on this page are not annotated read-only (\`readOnlyHint\`); annotate safe tools or pass \`--all-tools\` (\`smokeOptions: { all: true }\`) to call them.`,
+            "",
+          );
+        }
+      }
       if (p.smoke.findings.length) lines.push("```", formatFindings({ findings: p.smoke.findings, counts: p.smoke.counts, rulesRun: [] }), "```", "");
       if (p.smoke.runs.length) lines.push(formatSmokeRuns(p.smoke.runs), "");
     }
