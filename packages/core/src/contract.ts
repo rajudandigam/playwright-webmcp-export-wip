@@ -2,6 +2,7 @@
  * Tool contracts: a stable, diffable description of what a page exposes to
  * agents, suitable for storing as a snapshot in the repository.
  */
+import { schemaProperties, schemaRequired } from "./rules/helpers.js";
 import type { JsonSchema, PageSnapshot, ToolSnapshot, ToolSource } from "./types.js";
 
 export interface ContractTool {
@@ -81,7 +82,7 @@ export function toContract(snapshot: PageSnapshot): ToolContract {
       source: t.source,
       origin: t.origin,
     }))
-    .sort((a, b) => a.name.localeCompare(b.name) || a.origin.localeCompare(b.origin));
+    .sort((a, b) => a.name.localeCompare(b.name) || a.origin.localeCompare(b.origin) || a.source.localeCompare(b.source));
   return { version: 1, tools };
 }
 
@@ -89,50 +90,92 @@ export function serializeContract(contract: ToolContract): string {
   return JSON.stringify(contract, null, 2) + "\n";
 }
 
-function props(schema: JsonSchema | null): Record<string, JsonSchema> {
-  const properties = schema?.properties;
-  return properties && typeof properties === "object" && !Array.isArray(properties) ? (properties as Record<string, JsonSchema>) : {};
-}
-
 function schemaChanges(tool: string, before: JsonSchema | null, after: JsonSchema | null): ContractChange[] {
   const out: ContractChange[] = [];
-  if (JSON.stringify(before) === JSON.stringify(after)) return out;
-  const b = props(before);
-  const a = props(after);
-  for (const k of Object.keys(a)) if (!(k in b)) out.push({ kind: "schema-changed", tool, detail: `parameter "${k}" added` });
-  for (const k of Object.keys(b)) if (!(k in a)) out.push({ kind: "schema-changed", tool, detail: `parameter "${k}" removed` });
+  if (JSON.stringify(sortKeys(before ?? null)) === JSON.stringify(sortKeys(after ?? null))) return out;
+  const b = schemaProperties(before);
+  const a = schemaProperties(after);
+  for (const k of Object.keys(a)) if (!Object.hasOwn(b, k)) out.push({ kind: "schema-changed", tool, detail: `parameter "${k}" added` });
+  for (const k of Object.keys(b)) if (!Object.hasOwn(a, k)) out.push({ kind: "schema-changed", tool, detail: `parameter "${k}" removed` });
   for (const k of Object.keys(a)) {
-    if (!(k in b)) continue;
+    if (!Object.hasOwn(b, k)) continue;
     // A property is whatever the author wrote; null or a string has no keys to compare.
     if (JSON.stringify(a[k]?.type) !== JSON.stringify(b[k]?.type))
       out.push({ kind: "schema-changed", tool, detail: `parameter "${k}" type ${JSON.stringify(b[k]?.type)} -> ${JSON.stringify(a[k]?.type)}` });
-    if (JSON.stringify(a[k]?.enum) !== JSON.stringify(b[k]?.enum)) out.push({ kind: "schema-changed", tool, detail: `parameter "${k}" enum changed` });
+    if (JSON.stringify(sortKeys(a[k]?.enum)) !== JSON.stringify(sortKeys(b[k]?.enum)))
+      out.push({ kind: "schema-changed", tool, detail: `parameter "${k}" enum changed` });
     if (a[k]?.description !== b[k]?.description) out.push({ kind: "schema-changed", tool, detail: `parameter "${k}" description changed` });
   }
-  const rb = new Set((before?.required as string[] | undefined) ?? []);
-  const ra = new Set((after?.required as string[] | undefined) ?? []);
+  const rb = new Set(schemaRequired(before));
+  const ra = new Set(schemaRequired(after));
   for (const k of ra) if (!rb.has(k)) out.push({ kind: "schema-changed", tool, detail: `parameter "${k}" is now required` });
   for (const k of rb) if (!ra.has(k)) out.push({ kind: "schema-changed", tool, detail: `parameter "${k}" is no longer required` });
   if (!out.length) out.push({ kind: "schema-changed", tool, detail: "inputSchema changed" });
   return out;
 }
 
-export function diffContracts(before: ToolContract, after: ToolContract): ContractChange[] {
-  const key = (t: ContractTool) => `${t.origin} ${t.name}`;
-  const b = new Map(before.tools.map((t) => [key(t), t]));
-  const a = new Map(after.tools.map((t) => [key(t), t]));
+function groupByKey(tools: ContractTool[]): Map<string, ContractTool[]> {
+  const map = new Map<string, ContractTool[]>();
+  for (const t of tools) {
+    const k = `${t.origin} ${t.name}`;
+    let list = map.get(k);
+    if (!list) {
+      list = [];
+      map.set(k, list);
+    }
+    list.push(t);
+  }
+  return map;
+}
+
+function diffTool(prev: ContractTool, t: ContractTool): ContractChange[] {
   const out: ContractChange[] = [];
-  for (const [k, t] of a) if (!b.has(k)) out.push({ kind: "tool-added", tool: t.name, detail: `new ${t.source} tool at ${t.origin}` });
-  for (const [k, t] of b) if (!a.has(k)) out.push({ kind: "tool-removed", tool: t.name, detail: `${t.source} tool at ${t.origin} is gone` });
-  for (const [k, t] of a) {
-    const prev = b.get(k);
-    if (!prev) continue;
-    if ((prev.title ?? "") !== (t.title ?? "")) out.push({ kind: "title-changed", tool: t.name, detail: `"${prev.title ?? ""}" -> "${t.title ?? ""}"` });
-    if (prev.description !== t.description) out.push({ kind: "description-changed", tool: t.name, detail: `"${prev.description}" -> "${t.description}"` });
-    out.push(...schemaChanges(t.name, prev.inputSchema, t.inputSchema));
-    if (JSON.stringify(prev.annotations ?? null) !== JSON.stringify(t.annotations ?? null))
-      out.push({ kind: "annotations-changed", tool: t.name, detail: "annotations changed" });
-    if (prev.source !== t.source) out.push({ kind: "source-changed", tool: t.name, detail: `${prev.source} -> ${t.source}` });
+  if ((prev.title ?? "") !== (t.title ?? "")) out.push({ kind: "title-changed", tool: t.name, detail: `"${prev.title ?? ""}" -> "${t.title ?? ""}"` });
+  if (prev.description !== t.description) out.push({ kind: "description-changed", tool: t.name, detail: `"${prev.description}" -> "${t.description}"` });
+  out.push(...schemaChanges(t.name, prev.inputSchema, t.inputSchema));
+  if (JSON.stringify(sortKeys(prev.annotations ?? null)) !== JSON.stringify(sortKeys(t.annotations ?? null)))
+    out.push({ kind: "annotations-changed", tool: t.name, detail: "annotations changed" });
+  if (prev.source !== t.source) out.push({ kind: "source-changed", tool: t.name, detail: `${prev.source} -> ${t.source}` });
+  return out;
+}
+
+export function diffContracts(before: ToolContract, after: ToolContract): ContractChange[] {
+  const b = groupByKey(before.tools);
+  const a = groupByKey(after.tools);
+  const keys = new Set([...a.keys(), ...b.keys()]);
+  const out: ContractChange[] = [];
+  for (const k of keys) {
+    const remBefore = [...(b.get(k) ?? [])];
+    const remAfter = [...(a.get(k) ?? [])];
+    // 1. Pair identical records first so reordered duplicates or removals do not cause false diffs.
+    for (let i = remBefore.length - 1; i >= 0; i--) {
+      const match = remAfter.findIndex((t) => diffTool(remBefore[i], t).length === 0);
+      if (match !== -1) {
+        remBefore.splice(i, 1);
+        remAfter.splice(match, 1);
+      }
+    }
+    // 2. Pair remaining records with the same source before falling back to positional order.
+    for (let i = 0; i < remBefore.length;) {
+      const match = remAfter.findIndex((t) => t.source === remBefore[i].source);
+      if (match !== -1) {
+        out.push(...diffTool(remBefore[i], remAfter[match]));
+        remBefore.splice(i, 1);
+        remAfter.splice(match, 1);
+      } else {
+        i++;
+      }
+    }
+    const paired = Math.min(remBefore.length, remAfter.length);
+    for (let i = 0; i < paired; i++) out.push(...diffTool(remBefore[i], remAfter[i]));
+    for (let i = paired; i < remAfter.length; i++) {
+      const t = remAfter[i];
+      out.push({ kind: "tool-added", tool: t.name, detail: `new ${t.source} tool at ${t.origin}` });
+    }
+    for (let i = paired; i < remBefore.length; i++) {
+      const t = remBefore[i];
+      out.push({ kind: "tool-removed", tool: t.name, detail: `${t.source} tool at ${t.origin} is gone` });
+    }
   }
   return out;
 }
