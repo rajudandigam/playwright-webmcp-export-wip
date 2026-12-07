@@ -76,7 +76,52 @@ export function createMcpServer(codeMode: CodeMode, options: McpServerOptions = 
   // Resolved here rather than imported, so the package loads where there is no `process` (in a browser).
   const input = options.input ?? (globalThis as any).process.stdin;
   const output = options.output ?? (globalThis as any).process.stdout;
-  const send = (msg: unknown) => output.write(JSON.stringify(msg) + "\n");
+  const useWriteCallback = !options.output;
+  let outputClosed = false;
+  const outEvents = output as {
+    on?: (e: string, l: () => void) => void;
+    off?: (e: string, l: () => void) => void;
+    destroyed?: boolean;
+    writableEnded?: boolean;
+  };
+  const pendingWrites = new Set<Promise<void>>();
+  const pendingWriteResolvers = new Set<() => void>();
+  const onOutputClosed = () => {
+    outputClosed = true;
+    for (const done of [...pendingWriteResolvers]) done();
+  };
+  outEvents.on?.("error", onOutputClosed);
+  outEvents.on?.("close", onOutputClosed);
+  const send = (msg: unknown) => {
+    if (outputClosed || outEvents.destroyed || outEvents.writableEnded) {
+      outputClosed = true;
+      return;
+    }
+    const line = JSON.stringify(msg) + "\n";
+    let done: (() => void) | undefined;
+    try {
+      if (useWriteCallback) {
+        const wp: Promise<void> = new Promise<void>((res) => {
+          const finish = () => {
+            pendingWriteResolvers.delete(finish);
+            res();
+          };
+          done = finish;
+          pendingWriteResolvers.add(finish);
+        }).finally(() => pendingWrites.delete(wp));
+        pendingWrites.add(wp);
+        (output.write as (chunk: string, cb: (err?: Error | null) => void) => unknown)(line, (err) => {
+          if (err) outputClosed = true;
+          done?.();
+        });
+      } else {
+        output.write(line);
+      }
+    } catch {
+      outputClosed = true;
+      done?.();
+    }
+  };
   const inflight = new Set<Promise<unknown>>();
   // The API the client last listed. The description of webmcp_execute embeds it, so when a tool is
   // added, removed or redefined the client is told to list the tools again.
@@ -180,7 +225,22 @@ export function createMcpServer(codeMode: CodeMode, options: McpServerOptions = 
       if (buffered) onLine(buffered.endsWith("\r") ? buffered.slice(0, -1) : buffered);
       buffered = "";
       offChange();
-      void Promise.all(inflight).then(() => resolve());
+      void (async () => {
+        while (inflight.size) await Promise.allSettled([...inflight]);
+        if (pendingWrites.size) {
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          await Promise.race([Promise.allSettled([...pendingWrites]), new Promise<void>((r) => (timer = setTimeout(r, 500)))]);
+          clearTimeout(timer);
+        }
+        if (!useWriteCallback && outEvents.off) await new Promise((r) => setTimeout(r, 0));
+        outEvents.off?.("close", onOutputClosed);
+        if (pendingWrites.size) {
+          void Promise.allSettled([...pendingWrites]).finally(() => outEvents.off?.("error", onOutputClosed));
+        } else {
+          outEvents.off?.("error", onOutputClosed);
+        }
+        resolve();
+      })();
     };
     input.on("end", close);
     input.on("close", close);
