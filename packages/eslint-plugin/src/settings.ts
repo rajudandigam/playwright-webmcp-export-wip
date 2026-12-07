@@ -91,15 +91,19 @@ export function normalizeSite(entry: DefinitionSiteSetting): DefinitionSite | un
 export function definitionSites(settings: unknown): DefinitionSite[] {
   const extra = ((settings as { webmcp?: WebMCPSettings } | undefined)?.webmcp?.definitions ?? []) as DefinitionSiteSetting[];
   // The same definition location listed twice (a default repeated in settings, say) would report
-  // every finding twice; keep one entry per call/argument/tools/property and let a later entry add `options`.
+  // every finding twice; keep one entry per call/argument/tools/property and merge `options` and `derived`.
   const byLocation = new Map<string, DefinitionSite>();
   for (const entry of [...DEFAULT_DEFINITION_SITES, ...(Array.isArray(extra) ? extra : [])]) {
     const site = normalizeSite(entry);
     if (!site) continue;
     const key = JSON.stringify([site.call, site.argument ?? null, site.tools ?? null, site.property ?? null]);
     const existing = byLocation.get(key);
-    if (!existing) byLocation.set(key, { ...site });
-    else if (existing.options === undefined) existing.options = site.options;
+    if (!existing) {
+      byLocation.set(key, { ...site, ...(site.derived ? { derived: [...site.derived] } : {}) });
+    } else {
+      if (existing.options === undefined) existing.options = site.options;
+      if (site.derived?.length) existing.derived = [...new Set([...(existing.derived ?? []), ...site.derived])];
+    }
   }
   return [...byLocation.values()];
 }

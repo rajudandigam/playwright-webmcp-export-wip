@@ -51,13 +51,51 @@ function isParameter(identifier: ESTree.Identifier, sourceCode: SourceCode): boo
   return findVariable(identifier, sourceCode)?.defs.some((def) => def.type === "Parameter") ?? false;
 }
 
+type ScopeLike = { type?: string; upper?: ScopeLike | null };
+
+/** Nearest enclosing function/module/global execution scope (ignoring block-level scopes). */
+function executionScope(scope: ScopeLike | null | undefined): ScopeLike | null {
+  let cur: ScopeLike | null = scope ?? null;
+  while (cur && cur.type !== "function" && cur.type !== "module" && cur.type !== "global" && cur.type !== "class-static-block") {
+    cur = cur.upper ?? null;
+  }
+  return cur;
+}
+
 /**
- * `location`, `window.location`, `document.location`: the browser's own object. Not `args.location`
- * or a `location` parameter, which are data that happens to share the name.
+ * `location`, `window.location`, `document.location`: the browser's own object. Not `args.location`,
+ * a `location` parameter, or a local `const location = ...` variable holding unrelated data.
+ * When `allowAlias` is false (bare assignment target), local bindings are never treated as browser location.
  */
-function isLocation(node: Node, sourceCode: SourceCode): boolean {
+function isLocation(node: Node, sourceCode: SourceCode, seen = new Set<object>(), allowAlias = true): boolean {
   const n = unwrap(node);
-  if (n.type === "Identifier") return n.name === "location" && !isParameter(n, sourceCode);
+  if (n.type === "Identifier") {
+    const variable = findVariable(n, sourceCode);
+    if (variable && variable.defs.length > 0) {
+      if (!allowAlias || seen.has(variable)) return false;
+      // A local binding only refers to browser location if it aliases `window.location` / `document.location`
+      // and is not reassigned before this use (or across a different function scope).
+      if (variable.defs.length === 1) {
+        const def = variable.defs[0];
+        const useRef = variable.references.find((ref) => ref.identifier === n);
+        const useExecScope = executionScope(useRef?.from as ScopeLike | undefined);
+        const usePos = (n as { range?: [number, number] }).range?.[0];
+        const reassigned = variable.references.some((ref) => {
+          if (!ref.isWrite() || ref.identifier === def.name) return false;
+          const writeExecScope = executionScope(ref.from as ScopeLike | undefined);
+          if (!useExecScope || !writeExecScope || writeExecScope !== useExecScope) return true;
+          const writePos = (ref.identifier as { range?: [number, number] }).range?.[0];
+          return usePos === undefined || writePos === undefined || writePos < usePos;
+        });
+        if (!reassigned && def.type === "Variable" && def.node.type === "VariableDeclarator" && def.node.init) {
+          seen.add(variable);
+          return isLocation(def.node.init as Node, sourceCode, seen, true);
+        }
+      }
+      return false;
+    }
+    return n.name === "location";
+  }
   if (n.type !== "MemberExpression" || lastName(n) !== "location") return false;
   const object = unwrap(n.object as Node);
   return object.type === "Identifier" && GLOBAL_OBJECTS.has(object.name);
@@ -67,7 +105,7 @@ function isLocation(node: Node, sourceCode: SourceCode): boolean {
 function navigationAt(node: Node, sourceCode: SourceCode): string | undefined {
   if (node.type === "AssignmentExpression") {
     const left = unwrap(node.left as Node);
-    if (isLocation(left, sourceCode)) return "assigns location";
+    if (isLocation(left, sourceCode, new Set(), false)) return "assigns location";
     if (left.type === "MemberExpression" && isLocation(left.object as Node, sourceCode)) {
       const prop = lastName(left);
       if (prop && LOCATION_PROPS.has(prop)) return `sets location.${prop}`;
@@ -120,9 +158,9 @@ interface Hit {
 }
 
 /** The first navigation reachable from a function body, following calls to local functions. */
-function findNavigation(fn: AnyFunction, resolve: Resolver, sourceCode: SourceCode, depth = 0, seen = new Set<AnyFunction>()): Hit | undefined {
-  if (seen.has(fn)) return undefined;
-  seen.add(fn);
+function findNavigation(fn: AnyFunction, resolve: Resolver, sourceCode: SourceCode, depth = 0, seen = new Map<AnyFunction, number>()): Hit | undefined {
+  if ((seen.get(fn) ?? Infinity) <= depth) return undefined;
+  seen.set(fn, depth);
   const stack: Node[] = [fn.body as Node];
   while (stack.length) {
     const node = stack.pop()!;
@@ -157,7 +195,8 @@ export const navigationConsequential: ESLintRule.RuleModule = {
   },
   create(context) {
     const resolve = makeResolver(context.sourceCode);
-    return discoverTools(context, resolve, ({ node: obj }) => {
+    return discoverTools(context, resolve, ({ node: obj, derived }) => {
+      if (derived?.includes("annotations")) return;
       // A spread may carry annotations or execute this rule cannot see.
       if (obj.properties.some((p) => p.type !== "Property")) return;
       const execute = findProperty(obj, "execute");
